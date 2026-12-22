@@ -75,11 +75,15 @@ jobs:
           if ($mins -gt 350) { $mins = 350 }
 
           $knownHosts = "$env:TEMP\pinggy_known_hosts"
+          $keyPath = "$env:TEMP\pinggy_ed25519"
+          Remove-Item $keyPath, "$keyPath.pub" -ErrorAction SilentlyContinue
+          cmd.exe /c "ssh-keygen -q -t ed25519 -N `"`" -f `"$keyPath`""
+          if (-not (Test-Path $keyPath)) { throw "ssh-keygen failed." }
 
           function Start-PinggyTunnel {
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = "ssh.exe"
-            $psi.Arguments = "-p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$knownHosts`" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 4300:127.0.0.1:4300 -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
+            $psi.Arguments = "-p 443 -T -i `"$keyPath`" -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$knownHosts`" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 4300:127.0.0.1:4300 -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
             $psi.RedirectStandardInput = $true
             $psi.RedirectStandardOutput = $false
             $psi.RedirectStandardError = $false
@@ -110,7 +114,7 @@ jobs:
           $endpoint = $res.Endpoint
 
           if (-not $endpoint) {
-            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited))."
+            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited), code=$(if ($proc.HasExited) { $proc.ExitCode } else { 'running' }))."
           }
 
           $lines = @(
