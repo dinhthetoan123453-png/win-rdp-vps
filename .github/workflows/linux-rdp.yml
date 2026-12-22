@@ -69,9 +69,11 @@ jobs:
             echo "Installing Xfce4, TigerVNC, and noVNC..."
             sudo apt-get update -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=15
             sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=15 \
-              xfce4 xfce4-terminal dbus-x11 x11-xserver-utils tigervnc-standalone-server novnc websockify
+              xfce4 xfce4-terminal dbus-x11 x11-xserver-utils tigervnc-standalone-server tigervnc-tools tango-icon-theme novnc websockify
 
-            sudo -u rdpuser -H mkdir -p /home/rdpuser/.vnc
+            sudo -u rdpuser -H mkdir -p /home/rdpuser/.vnc /tmp/xdg-rdpuser
+            sudo chmod 700 /tmp/xdg-rdpuser
+            sudo chown rdpuser:rdpuser /tmp/xdg-rdpuser
             VNC_PASS_BIN=$(command -v tigervncpasswd || command -v vncpasswd)
             printf '%s\n' "$PASS" | sudo -u rdpuser -H "$VNC_PASS_BIN" -f | sudo -u rdpuser -H tee /home/rdpuser/.vnc/passwd >/dev/null
             sudo chmod 600 /home/rdpuser/.vnc/passwd
@@ -87,9 +89,9 @@ jobs:
 
             echo "Starting Xfce4 desktop..."
             if command -v dbus-run-session >/dev/null 2>&1; then
-              sudo -u rdpuser -H setsid env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-run-session -- startxfce4 </dev/null >/tmp/xfce.log 2>&1 &
+              sudo -u rdpuser -H setsid env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/xdg-rdpuser XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-run-session -- startxfce4 </dev/null >/tmp/xfce.log 2>&1 &
             else
-              sudo -u rdpuser -H setsid env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-launch --exit-with-session startxfce4 </dev/null >/tmp/xfce.log 2>&1 &
+              sudo -u rdpuser -H setsid env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/xdg-rdpuser XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-launch --exit-with-session startxfce4 </dev/null >/tmp/xfce.log 2>&1 &
             fi
             for _ in $(seq 1 20); do
               if pgrep -u rdpuser -x xfwm4 >/dev/null 2>&1; then break; fi
