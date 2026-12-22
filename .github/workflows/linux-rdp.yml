@@ -83,11 +83,15 @@ jobs:
             ss -tln | grep -q ':5901 ' || { cat /tmp/xvnc.log >&2; exit 1; }
 
             if command -v dbus-run-session >/dev/null 2>&1; then
-              sudo -u rdpuser -H bash -c 'nohup env DISPLAY=:1 dbus-run-session xfce4-session </dev/null >/tmp/xfce.log 2>&1 &'
+              sudo -u rdpuser -H bash -c 'nohup env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-run-session -- startxfce4 </dev/null >/tmp/xfce.log 2>&1 &'
             else
-              sudo -u rdpuser -H bash -c 'nohup env DISPLAY=:1 dbus-launch --exit-with-session xfce4-session </dev/null >/tmp/xfce.log 2>&1 &'
+              sudo -u rdpuser -H bash -c 'nohup env -i HOME=/home/rdpuser USER=rdpuser LOGNAME=rdpuser PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DISPLAY=:1 XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/share:/usr/local/share dbus-launch --exit-with-session startxfce4 </dev/null >/tmp/xfce.log 2>&1 &'
             fi
-            sleep 2
+            for _ in $(seq 1 20); do
+              if pgrep -u rdpuser -x xfwm4 >/dev/null 2>&1; then break; fi
+              sleep 0.5
+            done
+            pgrep -u rdpuser -x xfwm4 >/dev/null 2>&1 || { cat /tmp/xfce.log >&2; exit 1; }
 
             printf '%s\n' '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=vnc.html?autoconnect=1&resize=remote"></head><body>Redirecting to noVNC...</body></html>' | sudo tee /usr/share/novnc/index.html >/dev/null
             nohup websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901 </dev/null >/tmp/websockify.log 2>&1 &
