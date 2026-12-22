@@ -65,13 +65,13 @@ jobs:
 
           if [ "$MODE" = "vnc" ]; then
             KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
-            sudo "$KICKSTART" -configure -allowAccessFor -allUsers -privs -all
-            sudo "$KICKSTART" -configure -clientopts -setvnclegacy -vnclegacy yes
-            sudo "$KICKSTART" -configure -clientopts -setvncpw -vncpw "${PASS}"
-            sudo "$KICKSTART" -activate
-            sudo "$KICKSTART" -restart -agent -console
-            sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+            sudo "$KICKSTART" -deactivate -stop || true
+            sudo launchctl unload -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+            sudo killall loginwindow 2>/dev/null || true
             sleep 2
+            sudo "$KICKSTART" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -clientopts -setvnclegacy -vnclegacy yes -clientopts -setvncpw -vncpw "${PASS}" -restart -agent
+            sleep 3
+            ps aux | grep -iE 'WindowServer|loginwindow|ARDAgent|screensharing' | grep -v grep || true
             sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || { echo "Port 5900 not listening!" >&2; exit 1; }
             echo "TARGET_PORT=5900" >> "$GITHUB_ENV"
             echo "macOS Screen Sharing (VNC) ready on port 5900."
