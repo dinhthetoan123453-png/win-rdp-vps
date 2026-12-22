@@ -1,0 +1,158 @@
+name: macOS VNC / SSH VPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Connection mode (vnc = macOS Screen Sharing, ssh = Terminal)'
+        required: false
+        default: 'vnc'
+        type: choice
+        options:
+          - vnc
+          - ssh
+      runner:
+        description: 'Runner type (Apple Silicon M1 or Intel)'
+        required: false
+        default: 'macos-latest'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+      duration_minutes:
+        description: 'Duration in minutes (1-350)'
+        required: false
+        default: '55'
+        type: string
+
+jobs:
+  macos-vps:
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 360
+    steps:
+      - name: Setup User & Service (VNC / SSH)
+        env:
+          SECRET_RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+          MODE: ${{ inputs.mode || 'vnc' }}
+        run: |
+          set -euo pipefail
+          CPU=$(sysctl -n hw.ncpu)
+          RAM_GB=$(awk "BEGIN {printf \"%.1f\", $(sysctl -n hw.memsize)/1024/1024/1024}")
+          ARCH=$(uname -m)
+          OS_VER=$(sw_vers -productVersion)
+          USER_NAME=$(whoami)
+          echo "Runner Specs: macOS ${OS_VER}, ${CPU} cores, ${RAM_GB} GB RAM (${ARCH})"
+          echo "RUNNER_SPECS=macOS ${OS_VER}, ${CPU} cores, ${RAM_GB} GB RAM (${ARCH})" >> "$GITHUB_ENV"
+          echo "VPS_USER=${USER_NAME}" >> "$GITHUB_ENV"
+
+          PASS="${SECRET_RDP_PASS}"
+          if [ -z "$PASS" ]; then
+            echo "Missing RDP_PASSWORD secret" >&2
+            exit 1
+          fi
+          echo "::add-mask::${PASS}"
+
+          sudo dscl . -passwd "/Users/${USER_NAME}" "${PASS}"
+
+          if [ "$MODE" = "vnc" ]; then
+            KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+            sudo "$KICKSTART" -configure -allowAccessFor -allUsers -privs -all
+            sudo "$KICKSTART" -configure -clientopts -setvnclegacy -vnclegacy yes
+            sudo "$KICKSTART" -configure -clientopts -setvncpw -vncpw "${PASS}"
+            sudo "$KICKSTART" -activate
+            sudo "$KICKSTART" -restart -agent -console
+            sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+            sleep 2
+            sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || { echo "Port 5900 not listening!" >&2; exit 1; }
+            echo "TARGET_PORT=5900" >> "$GITHUB_ENV"
+            echo "macOS Screen Sharing (VNC) ready on port 5900."
+          else
+            sudo systemsetup -setremotelogin on
+            sleep 1
+            sudo lsof -nP -iTCP:22 -sTCP:LISTEN || { echo "Port 22 not listening!" >&2; exit 1; }
+            echo "TARGET_PORT=22" >> "$GITHUB_ENV"
+            echo "macOS SSH ready on port 22."
+          fi
+
+      - name: Start Tunnel & Keep Alive
+        env:
+          DURATION_MIN: ${{ inputs.duration_minutes || '55' }}
+          MODE: ${{ inputs.mode || 'vnc' }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/pinggy_key /tmp/pinggy_key.pub
+          ssh-keygen -q -t ed25519 -N "" -f /tmp/pinggy_key
+
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request
+
+          mins = 55
+          try:
+              mins = max(1, min(350, int(os.environ.get("DURATION_MIN", "55"))))
+          except ValueError:
+              pass
+
+          port = os.environ["TARGET_PORT"]
+          mode = os.environ.get("MODE", "vnc")
+          specs = os.environ.get("RUNNER_SPECS", "")
+          user = os.environ.get("VPS_USER", "runner")
+
+          def start_tunnel():
+              cmd = [
+                  "ssh", "-p", "443", "-T",
+                  "-i", "/tmp/pinggy_key",
+                  "-o", "BatchMode=yes",
+                  "-o", "PasswordAuthentication=no",
+                  "-o", "StrictHostKeyChecking=no",
+                  "-o", "UserKnownHostsFile=/tmp/pinggy_known_hosts",
+                  "-o", "ServerAliveInterval=30",
+                  "-o", "ServerAliveCountMax=3",
+                  "-o", "ExitOnForwardFailure=yes",
+                  "-L", "4300:127.0.0.1:4300",
+                  "-R", f"0:127.0.0.1:{port}",
+                  "tcp@free.pinggy.io",
+              ]
+              proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+              ep = None
+              for _ in range(30):
+                  time.sleep(1)
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:4300/urls", timeout=2) as r:
+                          data = json.loads(r.read().decode())
+                          if data.get("urls"):
+                              ep = data["urls"][0].replace("tcp://", "")
+                              break
+                  except Exception:
+                      pass
+                  if proc.poll() is not None:
+                      break
+              return proc, ep
+
+          proc, endpoint = start_tunnel()
+          if not endpoint:
+              raise SystemExit(f"Failed to establish Pinggy tunnel (rc={proc.poll()})")
+
+          summary = "\n".join([
+              f"## macOS ({mode.upper()}) VPS Ready",
+              f"- **Specs:** {specs}",
+              f"- **Address:** `{endpoint}`",
+              f"- **Username:** `{user}`",
+              "- **Password:** (from `RDP_PASSWORD` secret)",
+              f"- **Duration:** {mins} minutes",
+          ])
+          print(summary, flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary + "\n")
+
+          end_at = time.time() + mins * 60
+          while time.time() < end_at:
+              if proc.poll() is not None:
+                  print(f"Tunnel exited (code {proc.returncode}). Restarting...", flush=True)
+                  proc, new_ep = start_tunnel()
+                  if new_ep:
+                      print(f"New endpoint: {new_ep}", flush=True)
+              time.sleep(30)
+
+          if proc.poll() is None:
+              proc.terminate()
+          PY
