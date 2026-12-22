@@ -39,7 +39,7 @@ jobs:
           }
           Write-Host "::add-mask::$pass"
 
-          $securePass = Convert-SecureString $pass -AsPlainText -Force
+          $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
           if (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "rdpuser" -Password $securePass
           } else {
