@@ -6,7 +6,7 @@ on:
       duration_minutes:
         description: 'Duration in minutes (1-350)'
         required: false
-        default: '60'
+        default: '55'
         type: string
       rdp_password:
         description: 'RDP password (leave blank for random)'
@@ -59,40 +59,63 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $mins = 60
+          $mins = 55
           [void][int]::TryParse("${{ inputs.duration_minutes }}", [ref]$mins)
           if ($mins -lt 1) { $mins = 1 }
           if ($mins -gt 350) { $mins = 350 }
 
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ekzhang/bore/releases/latest" -Headers @{ "User-Agent" = "win-rdp-vps" }
-          $asset = $release.assets | Where-Object { $_.name -like "*x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find bore Windows release asset." }
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "bore.zip"
-          Expand-Archive -Path "bore.zip" -DestinationPath "bore_bin" -Force
-          $boreExe = (Get-ChildItem -Path "bore_bin" -Filter "bore.exe" -Recurse | Select-Object -First 1).FullName
+          $emptyIn = "$PWD\empty.in"
+          $outLog = "$PWD\ssh_out.log"
+          $errLog = "$PWD\ssh_err.log"
+          $knownHosts = "$env:TEMP\pinggy_known_hosts"
+          "" | Set-Content -Path $emptyIn
 
-          $outLog = "$PWD\bore_out.log"
-          $errLog = "$PWD\bore_err.log"
-          $proc = Start-Process -FilePath $boreExe -ArgumentList "local", "3389", "--to", "bore.pub" -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
-
-          $endpoint = $null
-          for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Seconds 1
-            $logs = ""
-            if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
-            if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
-            if ($logs -match '(bore\.pub:\d+)') {
-              $endpoint = $Matches[1]
-              break
+          function Start-PinggyTunnel {
+            Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+            $args = @(
+              "-p", "443",
+              "-N", "-T",
+              "-o", "StrictHostKeyChecking=no",
+              "-o", "UserKnownHostsFile=$knownHosts",
+              "-o", "ServerAliveInterval=30",
+              "-o", "ServerAliveCountMax=3",
+              "-o", "ExitOnForwardFailure=yes",
+              "-L", "4300:127.0.0.1:4300",
+              "-R", "0:127.0.0.1:3389",
+              "tcp@free.pinggy.io"
+            )
+            $p = Start-Process -FilePath "ssh.exe" -ArgumentList $args -RedirectStandardInput $emptyIn -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
+            $ep = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4300/urls" -TimeoutSec 2
+                if ($resp.urls -and $resp.urls.Count -gt 0) {
+                  $ep = ($resp.urls[0] -replace '^tcp://', '')
+                  break
+                }
+              } catch { }
+              $logs = ""
+              if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
+              if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
+              if ($logs -match 'tcp://([a-zA-Z0-9.-]+:\d+)') {
+                $ep = $Matches[1]
+                break
+              }
+              if ($p.HasExited) { break }
             }
-            if ($proc.HasExited) { break }
+            return @{ Proc = $p; Endpoint = $ep }
           }
 
+          $res = Start-PinggyTunnel
+          $proc = $res.Proc
+          $endpoint = $res.Endpoint
+
           if (-not $endpoint) {
-            Write-Host "Bore logs:"
+            Write-Host "SSH logs:"
             if (Test-Path $outLog) { Get-Content $outLog }
             if (Test-Path $errLog) { Get-Content $errLog }
-            throw "Failed to establish bore.pub tunnel."
+            throw "Failed to establish Pinggy TCP tunnel."
           }
 
           $lines = @(
@@ -114,15 +137,12 @@ jobs:
           $endAt = (Get-Date).AddMinutes($mins)
           while ((Get-Date) -lt $endAt) {
             if ($proc.HasExited) {
-              Write-Warning "Tunnel exited unexpectedly. Restarting..."
-              Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
-              $proc = Start-Process -FilePath $boreExe -ArgumentList "local", "3389", "--to", "bore.pub" -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
-              Start-Sleep -Seconds 5
-              $logs = ""
-              if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
-              if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
-              if ($logs -match '(bore\.pub:\d+)') {
-                Write-Host "New endpoint: $($Matches[1])"
+              Write-Warning "Tunnel exited (code $($proc.ExitCode)). Restarting..."
+              if (Test-Path $errLog) { Get-Content $errLog }
+              $res = Start-PinggyTunnel
+              $proc = $res.Proc
+              if ($res.Endpoint) {
+                Write-Host "New endpoint: $($res.Endpoint)"
               }
             }
             Start-Sleep -Seconds 30
