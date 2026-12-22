@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Connection mode (vnc = macOS Screen Sharing, ssh = Terminal)'
+        description: 'Connection mode (ssh = full macOS terminal, vnc = Screen Sharing - may be black-screened by macOS 15 TCC)'
         required: false
-        default: 'vnc'
+        default: 'ssh'
         type: choice
         options:
-          - vnc
           - ssh
+          - vnc
       runner:
         description: 'Runner type (Intel 4vCPU/14GB or Apple Silicon M1)'
         required: false
@@ -33,7 +33,7 @@ jobs:
       - name: Setup User & Service (VNC / SSH)
         env:
           SECRET_RDP_PASS: ${{ secrets.RDP_PASSWORD }}
-          MODE: ${{ inputs.mode || 'vnc' }}
+          MODE: ${{ inputs.mode || 'ssh' }}
         run: |
           set -euo pipefail
           CPU=$(sysctl -n hw.ncpu)
@@ -65,13 +65,8 @@ jobs:
 
           if [ "$MODE" = "vnc" ]; then
             KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
-            sudo "$KICKSTART" -deactivate -stop || true
-            sudo launchctl unload -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
-            sudo killall loginwindow 2>/dev/null || true
-            sleep 2
             sudo "$KICKSTART" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -clientopts -setvnclegacy -vnclegacy yes -clientopts -setvncpw -vncpw "${PASS}" -restart -agent
-            sleep 3
-            ps aux | grep -iE 'WindowServer|loginwindow|ARDAgent|screensharing' | grep -v grep || true
+            sleep 2
             sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || { echo "Port 5900 not listening!" >&2; exit 1; }
             echo "TARGET_PORT=5900" >> "$GITHUB_ENV"
             echo "macOS Screen Sharing (VNC) ready on port 5900."
@@ -86,7 +81,7 @@ jobs:
       - name: Start Tunnel & Keep Alive
         env:
           DURATION_MIN: ${{ inputs.duration_minutes || '55' }}
-          MODE: ${{ inputs.mode || 'vnc' }}
+          MODE: ${{ inputs.mode || 'ssh' }}
         run: |
           set -euo pipefail
           rm -f /tmp/pinggy_key /tmp/pinggy_key.pub
@@ -102,7 +97,7 @@ jobs:
               pass
 
           port = os.environ["TARGET_PORT"]
-          mode = os.environ.get("MODE", "vnc")
+          mode = os.environ.get("MODE", "ssh")
           specs = os.environ.get("RUNNER_SPECS", "")
           user = os.environ.get("VPS_USER", "rdpuser")
 
