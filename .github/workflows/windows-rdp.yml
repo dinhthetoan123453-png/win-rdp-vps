@@ -24,11 +24,21 @@ jobs:
         run: |
           $pass = "${{ inputs.rdp_password }}"
           if ([string]::IsNullOrWhiteSpace($pass)) {
-            $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#%'
+            $u = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+            $l = 'abcdefghijkmnpqrstuvwxyz'
+            $d = '23456789'
+            $s = '!@#%'
+            $all = $u + $l + $d + $s
             $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
             $bytes = New-Object byte[] 16
             $rng.GetBytes($bytes)
-            $pass = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+            $picked = @(
+              $u[$bytes[0] % $u.Length],
+              $l[$bytes[1] % $l.Length],
+              $d[$bytes[2] % $d.Length],
+              $s[$bytes[3] % $s.Length]
+            ) + ($bytes[4..15] | ForEach-Object { $all[$_ % $all.Length] })
+            $pass = -join ($picked | Get-Random -Count $picked.Count)
           }
           Add-Content -Path $env:GITHUB_ENV -Value "RDP_USER=rdpuser"
           Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$pass"
