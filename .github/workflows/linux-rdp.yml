@@ -1,14 +1,15 @@
-name: Linux RDP / SSH VPS
+name: Linux Web / RDP / SSH VPS
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Connection mode (rdp = Xfce Desktop, ssh = Terminal)'
+        description: 'Connection mode (web = Browser Desktop via domain, rdp = Xfce RDP, ssh = Terminal)'
         required: false
-        default: 'rdp'
+        default: 'web'
         type: choice
         options:
+          - web
           - rdp
           - ssh
       runner:
@@ -20,7 +21,7 @@ on:
           - ubuntu-latest
           - ubuntu-24.04-arm
       tunnel:
-        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h auto-rotate)'
+        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h direct host:port)'
         required: false
         default: 'cloudflare'
         type: choice
@@ -38,10 +39,10 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 360
     steps:
-      - name: Setup User & Service (RDP / SSH)
+      - name: Setup User & Service (Web / RDP / SSH)
         env:
           SECRET_RDP_PASS: ${{ secrets.RDP_PASSWORD }}
-          MODE: ${{ inputs.mode || 'rdp' }}
+          MODE: ${{ inputs.mode || 'web' }}
         run: |
           set -euo pipefail
           CPU=$(nproc)
@@ -63,7 +64,42 @@ jobs:
           echo "rdpuser:${PASS}" | sudo chpasswd
           sudo usermod -aG sudo rdpuser
 
-          if [ "$MODE" = "rdp" ]; then
+          if [ "$MODE" = "web" ]; then
+            export DEBIAN_FRONTEND=noninteractive
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfce4 xfce4-terminal dbus-x11 tigervnc-standalone-server novnc websockify
+
+            sudo -u rdpuser -H mkdir -p /home/rdpuser/.vnc
+            VNC_PASS_BIN=$(command -v tigervncpasswd || command -v vncpasswd)
+            printf '%s\n' "$PASS" | sudo -u rdpuser -H "$VNC_PASS_BIN" -f | sudo -u rdpuser -H tee /home/rdpuser/.vnc/passwd >/dev/null
+            sudo chmod 600 /home/rdpuser/.vnc/passwd
+
+            XVNC_BIN=$(command -v Xtigervnc || command -v Xvnc)
+            nohup sudo -u rdpuser -H "$XVNC_BIN" :1 -geometry 1440x900 -depth 24 -rfbport 5901 -rfbauth /home/rdpuser/.vnc/passwd -localhost yes -SecurityTypes VncAuth </dev/null >/tmp/xvnc.log 2>&1 &
+            for _ in $(seq 1 20); do
+              if ss -tln | grep -q ':5901 '; then break; fi
+              sleep 0.5
+            done
+            ss -tln | grep -q ':5901 ' || { cat /tmp/xvnc.log >&2; exit 1; }
+
+            if command -v dbus-run-session >/dev/null 2>&1; then
+              sudo -u rdpuser -H bash -c 'nohup env DISPLAY=:1 dbus-run-session xfce4-session </dev/null >/tmp/xfce.log 2>&1 &'
+            else
+              sudo -u rdpuser -H bash -c 'nohup env DISPLAY=:1 dbus-launch --exit-with-session xfce4-session </dev/null >/tmp/xfce.log 2>&1 &'
+            fi
+            sleep 2
+
+            printf '%s\n' '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=vnc.html?autoconnect=1&resize=remote"></head><body>Redirecting to noVNC...</body></html>' | sudo tee /usr/share/novnc/index.html >/dev/null
+            nohup websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901 </dev/null >/tmp/websockify.log 2>&1 &
+            for _ in $(seq 1 20); do
+              if ss -tln | grep -q ':6080 '; then break; fi
+              sleep 0.5
+            done
+            ss -tln | grep -q ':6080 ' || { cat /tmp/websockify.log >&2; exit 1; }
+            curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null
+            echo "TARGET_PORT=6080" >> "$GITHUB_ENV"
+            echo "Linux Xfce4 + noVNC ready on port 6080."
+          elif [ "$MODE" = "rdp" ]; then
             export DEBIAN_FRONTEND=noninteractive
             sudo apt-get update -qq
             sudo apt-get install -y -qq xfce4 xfce4-terminal dbus-x11 xrdp
@@ -89,7 +125,7 @@ jobs:
           CF_TUNNELS_JSON: ${{ secrets.CF_TUNNELS_JSON }}
           TUNNEL_MODE: ${{ inputs.tunnel || 'cloudflare' }}
           DURATION_MIN: ${{ inputs.duration_minutes || '355' }}
-          MODE: ${{ inputs.mode || 'rdp' }}
+          MODE: ${{ inputs.mode || 'web' }}
         run: |
           set -euo pipefail
           if [ "$TUNNEL_MODE" = "cloudflare" ]; then
@@ -116,9 +152,10 @@ jobs:
               pass
 
           port = os.environ["TARGET_PORT"]
-          mode = os.environ.get("MODE", "rdp")
+          mode = os.environ.get("MODE", "web")
           specs = os.environ.get("RUNNER_SPECS", "")
           hostname = "linux.toandinh027.cv"
+          svc_scheme = "http" if mode == "web" else "tcp"
 
           cred = json.loads(os.environ["CF_TUNNELS_JSON"])["linux"]
           print(f"::add-mask::{cred['TunnelSecret']}", flush=True)
@@ -133,7 +170,7 @@ jobs:
                   f"credentials-file: {cred_path}\n"
                   f"ingress:\n"
                   f"  - hostname: {hostname}\n"
-                  f"    service: tcp://127.0.0.1:{port}\n"
+                  f"    service: {svc_scheme}://127.0.0.1:{port}\n"
                   f"  - service: http_status:404\n"
               )
 
@@ -168,22 +205,31 @@ jobs:
                   proc.terminate()
               raise SystemExit(f"Cloudflare Tunnel failed to register (rc={proc.poll()})")
 
-          local_port = "13389" if mode == "rdp" else "12222"
-          connect_hint = (
-              f"Remmina / RDP to `127.0.0.1:{local_port}`"
-              if mode == "rdp"
-              else f"`ssh -p {local_port} rdpuser@127.0.0.1`"
-          )
-          summary = "\n".join([
-              f"## Linux ({mode.upper()}) VPS Ready (Cloudflare Tunnel)",
-              f"- **Specs:** {specs}",
-              f"- **Domain:** `{hostname}`",
-              f"- **Client command:** `cloudflared access tcp --hostname {hostname} --url 127.0.0.1:{local_port}`",
-              f"- **Connect:** {connect_hint}",
-              "- **Username:** `rdpuser`",
-              "- **Password:** (from `RDP_PASSWORD` secret)",
-              f"- **Duration:** {mins} minutes",
-          ])
+          if mode == "web":
+              summary = "\n".join([
+                  "## Linux Web Desktop Ready (noVNC + Cloudflare)",
+                  f"- **Specs:** {specs}",
+                  f"- **Open in Browser:** https://{hostname}/",
+                  "- **Password:** (from `RDP_PASSWORD` secret)",
+                  f"- **Duration:** {mins} minutes",
+              ])
+          else:
+              local_port = "13389" if mode == "rdp" else "12222"
+              connect_hint = (
+                  f"Remmina / RDP to `127.0.0.1:{local_port}`"
+                  if mode == "rdp"
+                  else f"`ssh -p {local_port} rdpuser@127.0.0.1`"
+              )
+              summary = "\n".join([
+                  f"## Linux ({mode.upper()}) VPS Ready (Cloudflare Tunnel)",
+                  f"- **Specs:** {specs}",
+                  f"- **Domain:** `{hostname}`",
+                  f"- **Client command:** `cloudflared access tcp --hostname {hostname} --url 127.0.0.1:{local_port}`",
+                  f"- **Connect:** {connect_hint}",
+                  "- **Username:** `rdpuser`",
+                  "- **Password:** (from `RDP_PASSWORD` secret)",
+                  f"- **Duration:** {mins} minutes",
+              ])
           print(summary, flush=True)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write(summary + "\n")
@@ -207,9 +253,9 @@ jobs:
             python3 - <<'PY'
           import json, os, subprocess, time, urllib.request
 
-          mins = 355
+          mins = 55
           try:
-              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "355"))))
+              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "55"))))
           except ValueError:
               pass
 
