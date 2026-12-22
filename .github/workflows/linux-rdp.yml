@@ -1,0 +1,159 @@
+name: Linux RDP / SSH VPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Connection mode (rdp = Xfce Desktop, ssh = Terminal)'
+        required: false
+        default: 'rdp'
+        type: choice
+        options:
+          - rdp
+          - ssh
+      runner:
+        description: 'Runner architecture (x64 or arm64)'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+      duration_minutes:
+        description: 'Duration in minutes (1-350)'
+        required: false
+        default: '55'
+        type: string
+
+jobs:
+  linux-vps:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 360
+    steps:
+      - name: Setup User & Service (RDP / SSH)
+        env:
+          SECRET_RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+          MODE: ${{ inputs.mode || 'rdp' }}
+        run: |
+          set -euo pipefail
+          CPU=$(nproc)
+          RAM_GB=$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo)
+          ARCH=$(uname -m)
+          echo "Runner Specs: ${CPU} vCPU, ${RAM_GB} GB RAM (${ARCH})"
+          echo "RUNNER_SPECS=${CPU} vCPU, ${RAM_GB} GB RAM (${ARCH})" >> "$GITHUB_ENV"
+
+          PASS="${SECRET_RDP_PASS}"
+          if [ -z "$PASS" ]; then
+            echo "Missing RDP_PASSWORD secret" >&2
+            exit 1
+          fi
+          echo "::add-mask::${PASS}"
+
+          if ! id rdpuser >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash rdpuser
+          fi
+          echo "rdpuser:${PASS}" | sudo chpasswd
+          sudo usermod -aG sudo rdpuser
+
+          if [ "$MODE" = "rdp" ]; then
+            export DEBIAN_FRONTEND=noninteractive
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfce4 xfce4-terminal dbus-x11 xrdp
+            echo "xfce4-session" | sudo tee /home/rdpuser/.xsession >/dev/null
+            sudo chown rdpuser:rdpuser /home/rdpuser/.xsession
+            sudo adduser xrdp ssl-cert >/dev/null 2>&1 || true
+            sudo systemctl enable xrdp
+            sudo systemctl restart xrdp
+            sleep 2
+            ss -tln | grep -q ':3389 ' || { echo "Port 3389 not listening!" >&2; exit 1; }
+            echo "TARGET_PORT=3389" >> "$GITHUB_ENV"
+            echo "Linux Xfce4 + XRDP ready on port 3389."
+          else
+            echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-vps-pass.conf >/dev/null
+            sudo systemctl restart ssh || sudo systemctl restart sshd
+            ss -tln | grep -q ':22 ' || { echo "Port 22 not listening!" >&2; exit 1; }
+            echo "TARGET_PORT=22" >> "$GITHUB_ENV"
+            echo "Linux SSH ready on port 22."
+          fi
+
+      - name: Start Tunnel & Keep Alive
+        env:
+          DURATION_MIN: ${{ inputs.duration_minutes || '55' }}
+          MODE: ${{ inputs.mode || 'rdp' }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/pinggy_key /tmp/pinggy_key.pub
+          ssh-keygen -q -t ed25519 -N "" -f /tmp/pinggy_key
+
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request
+
+          mins = 55
+          try:
+              mins = max(1, min(350, int(os.environ.get("DURATION_MIN", "55"))))
+          except ValueError:
+              pass
+
+          port = os.environ["TARGET_PORT"]
+          mode = os.environ.get("MODE", "rdp")
+          specs = os.environ.get("RUNNER_SPECS", "")
+
+          def start_tunnel():
+              cmd = [
+                  "ssh", "-p", "443", "-T",
+                  "-i", "/tmp/pinggy_key",
+                  "-o", "BatchMode=yes",
+                  "-o", "PasswordAuthentication=no",
+                  "-o", "StrictHostKeyChecking=no",
+                  "-o", "UserKnownHostsFile=/tmp/pinggy_known_hosts",
+                  "-o", "ServerAliveInterval=30",
+                  "-o", "ServerAliveCountMax=3",
+                  "-o", "ExitOnForwardFailure=yes",
+                  "-L", "4300:127.0.0.1:4300",
+                  "-R", f"0:127.0.0.1:{port}",
+                  "tcp@free.pinggy.io",
+              ]
+              proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+              ep = None
+              for _ in range(30):
+                  time.sleep(1)
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:4300/urls", timeout=2) as r:
+                          data = json.loads(r.read().decode())
+                          if data.get("urls"):
+                              ep = data["urls"][0].replace("tcp://", "")
+                              break
+                  except Exception:
+                      pass
+                  if proc.poll() is not None:
+                      break
+              return proc, ep
+
+          proc, endpoint = start_tunnel()
+          if not endpoint:
+              raise SystemExit(f"Failed to establish Pinggy tunnel (rc={proc.poll()})")
+
+          summary = "\n".join([
+              f"## Linux ({mode.upper()}) VPS Ready",
+              f"- **Specs:** {specs}",
+              f"- **Address:** `{endpoint}`",
+              "- **Username:** `rdpuser`",
+              "- **Password:** (from `RDP_PASSWORD` secret)",
+              f"- **Duration:** {mins} minutes",
+          ])
+          print(summary, flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary + "\n")
+
+          end_at = time.time() + mins * 60
+          while time.time() < end_at:
+              if proc.poll() is not None:
+                  print(f"Tunnel exited (code {proc.returncode}). Restarting...", flush=True)
+                  proc, new_ep = start_tunnel()
+                  if new_ep:
+                      print(f"New endpoint: {new_ep}", flush=True)
+              time.sleep(30)
+
+          if proc.poll() is None:
+              proc.terminate()
+          PY
