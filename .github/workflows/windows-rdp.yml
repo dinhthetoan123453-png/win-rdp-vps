@@ -8,40 +8,29 @@ on:
         required: false
         default: '55'
         type: string
-      rdp_password:
-        description: 'RDP password (leave blank for random)'
-        required: false
-        default: ''
-        type: string
 
 jobs:
   windows-vps:
     runs-on: windows-latest
     timeout-minutes: 360
     steps:
-      - name: Enable RDP & Create User
+      - name: Enable RDP, Create User & Optimize Performance
         shell: powershell
+        env:
+          SECRET_RDP_PASS: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $pass = "${{ inputs.rdp_password }}"
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = $cs.NumberOfLogicalProcessors
+          $ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+          Write-Host "Runner Specs: $cpu vCPU, $ramGb GB RAM"
+
+          $pass = $env:SECRET_RDP_PASS
           if ([string]::IsNullOrWhiteSpace($pass)) {
-            $u = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-            $l = 'abcdefghijkmnpqrstuvwxyz'
-            $d = '23456789'
-            $s = '!@#%'
-            $all = $u + $l + $d + $s
-            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-            $bytes = New-Object byte[] 16
-            $rng.GetBytes($bytes)
-            $picked = @(
-              $u[$bytes[0] % $u.Length],
-              $l[$bytes[1] % $l.Length],
-              $d[$bytes[2] % $d.Length],
-              $s[$bytes[3] % $s.Length]
-            ) + ($bytes[4..15] | ForEach-Object { $all[$_ % $all.Length] })
-            $pass = -join ($picked | Get-Random -Count $picked.Count)
+            Write-Error "Missing RDP_PASSWORD repository secret."
+            exit 1
           }
-          Add-Content -Path $env:GITHUB_ENV -Value "RDP_USER=rdpuser"
-          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$pass"
+          Write-Host "::add-mask::$pass"
+
           $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
           if (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "rdpuser" -Password $securePass
@@ -51,8 +40,38 @@ jobs:
           Add-LocalGroupMember -Group "Administrators" -Member "rdpuser" -ErrorAction SilentlyContinue
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpuser" -ErrorAction SilentlyContinue
 
+          # Power plan & Defender tuning for smoother RDP
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+
+          # Visual effects tuning (Best Performance, disable transparency & animations)
+          $regPaths = @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects',
+            'Registry::HKEY_USERS\.DEFAULT\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          )
+          foreach ($rp in $regPaths) {
+            if (-not (Test-Path $rp)) { New-Item -Path $rp -Force | Out-Null }
+            Set-ItemProperty -Path $rp -Name 'VisualFXSetting' -Value 2 -Type DWord -ErrorAction SilentlyContinue
+          }
+          $themePaths = @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',
+            'Registry::HKEY_USERS\.DEFAULT\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          )
+          foreach ($tp in $themePaths) {
+            if (-not (Test-Path $tp)) { New-Item -Path $tp -Force | Out-Null }
+            Set-ItemProperty -Path $tp -Name 'EnableTransparency' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+          }
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'DragFullWindows' -Value '0' -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name 'MinAnimate' -Value '0' -ErrorAction SilentlyContinue
+
+          # Enable RDP + NLA + Firewall
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $tsPolicy)) { New-Item -Path $tsPolicy -Force | Out-Null }
+          Set-ItemProperty -Path $tsPolicy -Name 'AVC444ModePreferred' -Value 1 -Type DWord -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path $tsPolicy -Name 'AVCHardwareEncodePreferred' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName "RDP-TCP-3389" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue | Out-Null
           Start-Service TermService -ErrorAction SilentlyContinue
@@ -63,6 +82,7 @@ jobs:
             Write-Error "Port 3389 is not listening!"
             exit 1
           }
+          Add-Content -Path $env:GITHUB_ENV -Value "RUNNER_SPECS=$cpu vCPU, $ramGb GB RAM"
           Write-Host "RDP enabled and listening on port 3389."
 
       - name: Start Tunnel & Keep Alive
@@ -114,20 +134,16 @@ jobs:
           $endpoint = $res.Endpoint
 
           if (-not $endpoint) {
-            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited), code=$(if ($proc.HasExited) { $proc.ExitCode } else { 'running' }))."
+            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited))."
           }
 
           $lines = @(
             "## Windows RDP VPS Ready",
+            "- **Specs:** $env:RUNNER_SPECS",
             "- **Address (Computer):** ``$endpoint``",
-            "- **Username:** ``$env:RDP_USER``",
-            "- **Password:** ``$env:RDP_PASS``",
-            "- **Duration:** $mins minutes",
-            "",
-            "Linux connect command:",
-            "``````bash",
-            "xfreerdp /v:$endpoint /u:$env:RDP_USER /p:'$env:RDP_PASS' /cert:ignore /dynamic-resolution",
-            "``````"
+            "- **Username:** ``rdpuser``",
+            "- **Password:** (from ``RDP_PASSWORD`` secret)",
+            "- **Duration:** $mins minutes"
           )
           $summary = $lines -join "`n"
           Write-Host $summary
