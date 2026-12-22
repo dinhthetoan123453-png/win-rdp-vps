@@ -19,10 +19,18 @@ on:
         options:
           - macos-15-intel
           - macos-latest
-      duration_minutes:
-        description: 'Duration in minutes (1-350)'
+      tunnel:
+        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h auto-rotate)'
         required: false
-        default: '55'
+        default: 'cloudflare'
+        type: choice
+        options:
+          - cloudflare
+          - pinggy
+      duration_minutes:
+        description: 'Duration in minutes (1-355, default 355 = ~6 hours)'
+        required: false
+        default: '355'
         type: string
 
 jobs:
@@ -80,19 +88,131 @@ jobs:
 
       - name: Start Tunnel & Keep Alive
         env:
-          DURATION_MIN: ${{ inputs.duration_minutes || '55' }}
+          CF_TUNNELS_JSON: ${{ secrets.CF_TUNNELS_JSON }}
+          TUNNEL_MODE: ${{ inputs.tunnel || 'cloudflare' }}
+          DURATION_MIN: ${{ inputs.duration_minutes || '355' }}
           MODE: ${{ inputs.mode || 'ssh' }}
         run: |
           set -euo pipefail
-          rm -f /tmp/pinggy_key /tmp/pinggy_key.pub
-          ssh-keygen -q -t ed25519 -N "" -f /tmp/pinggy_key
+          if [ "$TUNNEL_MODE" = "cloudflare" ]; then
+            if [ -z "${CF_TUNNELS_JSON:-}" ]; then
+              echo "Missing CF_TUNNELS_JSON secret" >&2
+              exit 1
+            fi
+            ARCH=$(uname -m)
+            if [ "$ARCH" = "arm64" ]; then
+              CF_TGZ="cloudflared-darwin-arm64.tgz"
+            else
+              CF_TGZ="cloudflared-darwin-amd64.tgz"
+            fi
+            curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/${CF_TGZ}" | tar -xz -C /tmp
+            chmod +x /tmp/cloudflared
 
-          python3 - <<'PY'
+            python3 - <<'PY'
+          import json, os, subprocess, time
+
+          mins = 355
+          try:
+              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "355"))))
+          except ValueError:
+              pass
+
+          port = os.environ["TARGET_PORT"]
+          mode = os.environ.get("MODE", "ssh")
+          specs = os.environ.get("RUNNER_SPECS", "")
+          user = os.environ.get("VPS_USER", "rdpuser")
+          hostname = "mac.toandinh027.cv"
+
+          cred = json.loads(os.environ["CF_TUNNELS_JSON"])["mac"]
+          print(f"::add-mask::{cred['TunnelSecret']}", flush=True)
+          cred_path = "/tmp/cf_mac_creds.json"
+          with open(cred_path, "w") as f:
+              json.dump(cred, f)
+
+          cfg_path = "/tmp/cf_mac_config.yml"
+          with open(cfg_path, "w") as f:
+              f.write(
+                  f"tunnel: {cred['TunnelID']}\n"
+                  f"credentials-file: {cred_path}\n"
+                  f"ingress:\n"
+                  f"  - hostname: {hostname}\n"
+                  f"    service: tcp://127.0.0.1:{port}\n"
+                  f"  - service: http_status:404\n"
+              )
+
+          log_path = "/tmp/cf_mac.log"
+
+          def start_cf():
+              lf = open(log_path, "w")
+              p = subprocess.Popen(
+                  ["/tmp/cloudflared", "tunnel", "--no-autoupdate", "--config", cfg_path, "run"],
+                  stdout=lf,
+                  stderr=subprocess.STDOUT,
+              )
+              ok = False
+              for _ in range(45):
+                  time.sleep(1)
+                  try:
+                      with open(log_path) as rf:
+                          if "Registered tunnel connection" in rf.read():
+                              ok = True
+                              break
+                  except Exception:
+                      pass
+                  if p.poll() is not None:
+                      break
+              return p, lf, ok
+
+          proc, logf, registered = start_cf()
+          if not registered:
+              with open(log_path) as rf:
+                  print(rf.read()[-2000:], flush=True)
+              if proc.poll() is None:
+                  proc.terminate()
+              raise SystemExit(f"Cloudflare Tunnel failed to register (rc={proc.poll()})")
+
+          local_port = "15900" if mode == "vnc" else "12223"
+          connect_hint = (
+              f"VNC to `127.0.0.1:{local_port}`"
+              if mode == "vnc"
+              else f"`ssh -p {local_port} {user}@127.0.0.1`"
+          )
+          summary = "\n".join([
+              f"## macOS ({mode.upper()}) VPS Ready (Cloudflare Tunnel)",
+              f"- **Specs:** {specs}",
+              f"- **Domain:** `{hostname}`",
+              f"- **Client command:** `cloudflared access tcp --hostname {hostname} --url 127.0.0.1:{local_port}`",
+              f"- **Connect:** {connect_hint}",
+              f"- **Username:** `{user}`",
+              "- **Password:** (from `RDP_PASSWORD` secret)",
+              f"- **Duration:** {mins} minutes",
+          ])
+          print(summary, flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary + "\n")
+
+          end_at = time.time() + mins * 60
+          while time.time() < end_at:
+              if proc.poll() is not None:
+                  print(f"Cloudflare tunnel exited (code {proc.returncode}). Restarting...", flush=True)
+                  logf.close()
+                  proc, logf, _ = start_cf()
+              time.sleep(30)
+
+          if proc.poll() is None:
+              proc.terminate()
+          logf.close()
+          PY
+          else
+            rm -f /tmp/pinggy_key /tmp/pinggy_key.pub
+            ssh-keygen -q -t ed25519 -N "" -f /tmp/pinggy_key
+
+            python3 - <<'PY'
           import json, os, subprocess, time, urllib.request
 
-          mins = 55
+          mins = 355
           try:
-              mins = max(1, min(350, int(os.environ.get("DURATION_MIN", "55"))))
+              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "355"))))
           except ValueError:
               pass
 
@@ -137,7 +257,7 @@ jobs:
               raise SystemExit(f"Failed to establish Pinggy tunnel (rc={proc.poll()})")
 
           summary = "\n".join([
-              f"## macOS ({mode.upper()}) VPS Ready",
+              f"## macOS ({mode.upper()}) VPS Ready (Pinggy)",
               f"- **Specs:** {specs}",
               f"- **Address:** `{endpoint}`",
               f"- **Username:** `{user}`",
@@ -160,3 +280,4 @@ jobs:
           if proc.poll() is None:
               proc.terminate()
           PY
+          fi
