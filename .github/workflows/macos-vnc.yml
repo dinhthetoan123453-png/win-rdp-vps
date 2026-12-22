@@ -12,13 +12,13 @@ on:
           - vnc
           - ssh
       runner:
-        description: 'Runner type (Apple Silicon M1 or Intel)'
+        description: 'Runner type (Intel 4vCPU/14GB or Apple Silicon M1)'
         required: false
-        default: 'macos-latest'
+        default: 'macos-15-intel'
         type: choice
         options:
-          - macos-latest
           - macos-15-intel
+          - macos-latest
       duration_minutes:
         description: 'Duration in minutes (1-350)'
         required: false
@@ -27,7 +27,7 @@ on:
 
 jobs:
   macos-vps:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 360
     steps:
       - name: Setup User & Service (VNC / SSH)
@@ -40,10 +40,8 @@ jobs:
           RAM_GB=$(awk "BEGIN {printf \"%.1f\", $(sysctl -n hw.memsize)/1024/1024/1024}")
           ARCH=$(uname -m)
           OS_VER=$(sw_vers -productVersion)
-          USER_NAME=$(whoami)
           echo "Runner Specs: macOS ${OS_VER}, ${CPU} cores, ${RAM_GB} GB RAM (${ARCH})"
           echo "RUNNER_SPECS=macOS ${OS_VER}, ${CPU} cores, ${RAM_GB} GB RAM (${ARCH})" >> "$GITHUB_ENV"
-          echo "VPS_USER=${USER_NAME}" >> "$GITHUB_ENV"
 
           PASS="${SECRET_RDP_PASS}"
           if [ -z "$PASS" ]; then
@@ -52,7 +50,18 @@ jobs:
           fi
           echo "::add-mask::${PASS}"
 
-          sudo dscl . -passwd "/Users/${USER_NAME}" "${PASS}"
+          if ! id rdpuser >/dev/null 2>&1; then
+            sudo dscl . -create /Users/rdpuser
+            sudo dscl . -create /Users/rdpuser UserShell /bin/zsh
+            sudo dscl . -create /Users/rdpuser RealName "RDP User"
+            sudo dscl . -create /Users/rdpuser UniqueID 599
+            sudo dscl . -create /Users/rdpuser PrimaryGroupID 20
+            sudo dscl . -create /Users/rdpuser NFSHomeDirectory /Users/rdpuser
+            sudo createhomedir -c -u rdpuser >/dev/null 2>&1 || true
+          fi
+          sudo dscl . -passwd /Users/rdpuser "${PASS}"
+          sudo dseditgroup -o edit -a rdpuser -t user admin
+          echo "VPS_USER=rdpuser" >> "$GITHUB_ENV"
 
           if [ "$MODE" = "vnc" ]; then
             KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
@@ -95,7 +104,7 @@ jobs:
           port = os.environ["TARGET_PORT"]
           mode = os.environ.get("MODE", "vnc")
           specs = os.environ.get("RUNNER_SPECS", "")
-          user = os.environ.get("VPS_USER", "runner")
+          user = os.environ.get("VPS_USER", "rdpuser")
 
           def start_tunnel():
               cmd = [
