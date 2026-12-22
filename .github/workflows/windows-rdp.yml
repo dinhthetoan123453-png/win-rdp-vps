@@ -1,0 +1,130 @@
+name: Windows RDP VPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Duration in minutes (1-350)'
+        required: false
+        default: '60'
+        type: string
+      rdp_password:
+        description: 'RDP password (leave blank for random)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  windows-vps:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Enable RDP & Create User
+        shell: powershell
+        run: |
+          $pass = "${{ inputs.rdp_password }}"
+          if ([string]::IsNullOrWhiteSpace($pass)) {
+            $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#%'
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $bytes = New-Object byte[] 16
+            $rng.GetBytes($bytes)
+            $pass = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_USER=rdpuser"
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$pass"
+          $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
+          if (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "rdpuser" -Password $securePass
+          } else {
+            New-LocalUser -Name "rdpuser" -Password $securePass -FullName "RDP User" -PasswordNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "rdpuser" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpuser" -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "RDP-TCP-3389" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+          Start-Service TermService -ErrorAction SilentlyContinue
+          Set-Service TermService -StartupType Automatic -ErrorAction SilentlyContinue
+
+          $listening = netstat -an | Select-String ":3389\s+.*LISTENING"
+          if (-not $listening) {
+            Write-Error "Port 3389 is not listening!"
+            exit 1
+          }
+          Write-Host "RDP enabled and listening on port 3389."
+
+      - name: Start Tunnel & Keep Alive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mins = 60
+          [void][int]::TryParse("${{ inputs.duration_minutes }}", [ref]$mins)
+          if ($mins -lt 1) { $mins = 1 }
+          if ($mins -gt 350) { $mins = 350 }
+
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ekzhang/bore/releases/latest" -Headers @{ "User-Agent" = "win-rdp-vps" }
+          $asset = $release.assets | Where-Object { $_.name -like "*x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find bore Windows release asset." }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "bore.zip"
+          Expand-Archive -Path "bore.zip" -DestinationPath "bore_bin" -Force
+          $boreExe = (Get-ChildItem -Path "bore_bin" -Filter "bore.exe" -Recurse | Select-Object -First 1).FullName
+
+          $outLog = "$PWD\bore_out.log"
+          $errLog = "$PWD\bore_err.log"
+          $proc = Start-Process -FilePath $boreExe -ArgumentList "local", "3389", "--to", "bore.pub" -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
+
+          $endpoint = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 1
+            $logs = ""
+            if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
+            if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
+            if ($logs -match '(bore\.pub:\d+)') {
+              $endpoint = $Matches[1]
+              break
+            }
+            if ($proc.HasExited) { break }
+          }
+
+          if (-not $endpoint) {
+            Write-Host "Bore logs:"
+            if (Test-Path $outLog) { Get-Content $outLog }
+            if (Test-Path $errLog) { Get-Content $errLog }
+            throw "Failed to establish bore.pub tunnel."
+          }
+
+          $lines = @(
+            "## Windows RDP VPS Ready",
+            "- **Address (Computer):** ``$endpoint``",
+            "- **Username:** ``$env:RDP_USER``",
+            "- **Password:** ``$env:RDP_PASS``",
+            "- **Duration:** $mins minutes",
+            "",
+            "Linux connect command:",
+            "``````bash",
+            "xfreerdp /v:$endpoint /u:$env:RDP_USER /p:'$env:RDP_PASS' /cert:ignore /dynamic-resolution",
+            "``````"
+          )
+          $summary = $lines -join "`n"
+          Write-Host $summary
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+          $endAt = (Get-Date).AddMinutes($mins)
+          while ((Get-Date) -lt $endAt) {
+            if ($proc.HasExited) {
+              Write-Warning "Tunnel exited unexpectedly. Restarting..."
+              Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+              $proc = Start-Process -FilePath $boreExe -ArgumentList "local", "3389", "--to", "bore.pub" -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
+              Start-Sleep -Seconds 5
+              $logs = ""
+              if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
+              if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
+              if ($logs -match '(bore\.pub:\d+)') {
+                Write-Host "New endpoint: $($Matches[1])"
+              }
+            }
+            Start-Sleep -Seconds 30
+          }
+          if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
