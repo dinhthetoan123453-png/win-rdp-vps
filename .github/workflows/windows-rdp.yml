@@ -74,43 +74,31 @@ jobs:
           if ($mins -lt 1) { $mins = 1 }
           if ($mins -gt 350) { $mins = 350 }
 
-          $emptyIn = "$PWD\empty.in"
-          $outLog = "$PWD\ssh_out.log"
-          $errLog = "$PWD\ssh_err.log"
           $knownHosts = "$env:TEMP\pinggy_known_hosts"
-          "" | Set-Content -Path $emptyIn
 
           function Start-PinggyTunnel {
-            Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
-            $args = @(
-              "-p", "443",
-              "-N", "-T",
-              "-o", "StrictHostKeyChecking=no",
-              "-o", "UserKnownHostsFile=$knownHosts",
-              "-o", "ServerAliveInterval=30",
-              "-o", "ServerAliveCountMax=3",
-              "-o", "ExitOnForwardFailure=yes",
-              "-L", "4300:127.0.0.1:4300",
-              "-R", "0:127.0.0.1:3389",
-              "tcp@free.pinggy.io"
-            )
-            $p = Start-Process -FilePath "ssh.exe" -ArgumentList $args -RedirectStandardInput $emptyIn -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -NoNewWindow
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "ssh.exe"
+            $psi.Arguments = "-p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$knownHosts`" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 4300:127.0.0.1:4300 -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $false
+            $psi.RedirectStandardError = $false
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+
             $ep = $null
             for ($i = 0; $i -lt 30; $i++) {
               Start-Sleep -Seconds 1
-              try {
-                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4300/urls" -TimeoutSec 2
-                if ($resp.urls -and $resp.urls.Count -gt 0) {
-                  $ep = ($resp.urls[0] -replace '^tcp://', '')
-                  break
-                }
-              } catch { }
-              $logs = ""
-              if (Test-Path $outLog) { $logs += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
-              if (Test-Path $errLog) { $logs += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
-              if ($logs -match 'tcp://([a-zA-Z0-9.-]+:\d+)') {
-                $ep = $Matches[1]
-                break
+              $json = & curl.exe -s --max-time 2 "http://127.0.0.1:4300/urls" 2>$null
+              if ($json) {
+                try {
+                  $parsed = $json | ConvertFrom-Json
+                  if ($parsed.urls -and $parsed.urls.Count -gt 0) {
+                    $ep = ($parsed.urls[0] -replace '^tcp://', '')
+                    break
+                  }
+                } catch { }
               }
               if ($p.HasExited) { break }
             }
@@ -122,10 +110,7 @@ jobs:
           $endpoint = $res.Endpoint
 
           if (-not $endpoint) {
-            Write-Host "SSH logs:"
-            if (Test-Path $outLog) { Get-Content $outLog }
-            if (Test-Path $errLog) { Get-Content $errLog }
-            throw "Failed to establish Pinggy TCP tunnel."
+            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited))."
           }
 
           $lines = @(
@@ -148,7 +133,6 @@ jobs:
           while ((Get-Date) -lt $endAt) {
             if ($proc.HasExited) {
               Write-Warning "Tunnel exited (code $($proc.ExitCode)). Restarting..."
-              if (Test-Path $errLog) { Get-Content $errLog }
               $res = Start-PinggyTunnel
               $proc = $res.Proc
               if ($res.Endpoint) {
@@ -157,4 +141,4 @@ jobs:
             }
             Start-Sleep -Seconds 30
           }
-          if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          if (-not $proc.HasExited) { $proc.Kill() }
