@@ -3,10 +3,18 @@ name: Windows RDP VPS
 on:
   workflow_dispatch:
     inputs:
-      duration_minutes:
-        description: 'Duration in minutes (1-350)'
+      tunnel:
+        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h auto-rotate)'
         required: false
-        default: '55'
+        default: 'cloudflare'
+        type: choice
+        options:
+          - cloudflare
+          - pinggy
+      duration_minutes:
+        description: 'Duration in minutes (1-355, default 355 = ~6 hours)'
+        required: false
+        default: '355'
         type: string
 
 jobs:
@@ -31,7 +39,7 @@ jobs:
           }
           Write-Host "::add-mask::$pass"
 
-          $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
+          $securePass = Convert-SecureString $pass -AsPlainText -Force
           if (Get-LocalUser -Name "rdpuser" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "rdpuser" -Password $securePass
           } else {
@@ -87,78 +95,179 @@ jobs:
 
       - name: Start Tunnel & Keep Alive
         shell: powershell
+        env:
+          CF_TUNNELS_JSON: ${{ secrets.CF_TUNNELS_JSON }}
+          TUNNEL_MODE: ${{ inputs.tunnel || 'cloudflare' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $mins = 55
+          $mins = 355
           [void][int]::TryParse("${{ inputs.duration_minutes }}", [ref]$mins)
           if ($mins -lt 1) { $mins = 1 }
-          if ($mins -gt 350) { $mins = 350 }
+          if ($mins -gt 355) { $mins = 355 }
 
-          $knownHosts = "$env:TEMP\pinggy_known_hosts"
-          $keyPath = "$env:TEMP\pinggy_ed25519"
-          Remove-Item $keyPath, "$keyPath.pub" -ErrorAction SilentlyContinue
-          cmd.exe /c "ssh-keygen -q -t ed25519 -N `"`" -f `"$keyPath`""
-          if (-not (Test-Path $keyPath)) { throw "ssh-keygen failed." }
+          $tunnelMode = $env:TUNNEL_MODE
+          if ([string]::IsNullOrWhiteSpace($tunnelMode)) { $tunnelMode = "cloudflare" }
 
-          function Start-PinggyTunnel {
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = "ssh.exe"
-            $psi.Arguments = "-p 443 -T -i `"$keyPath`" -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$knownHosts`" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 4300:127.0.0.1:4300 -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
-            $psi.RedirectStandardInput = $true
-            $psi.RedirectStandardOutput = $false
-            $psi.RedirectStandardError = $false
-            $psi.UseShellExecute = $false
-            $psi.CreateNoWindow = $true
-            $p = [System.Diagnostics.Process]::Start($psi)
-
-            $ep = $null
-            for ($i = 0; $i -lt 30; $i++) {
-              Start-Sleep -Seconds 1
-              $json = & curl.exe -s --max-time 2 "http://127.0.0.1:4300/urls" 2>$null
-              if ($json) {
-                try {
-                  $parsed = $json | ConvertFrom-Json
-                  if ($parsed.urls -and $parsed.urls.Count -gt 0) {
-                    $ep = ($parsed.urls[0] -replace '^tcp://', '')
-                    break
-                  }
-                } catch { }
-              }
-              if ($p.HasExited) { break }
+          if ($tunnelMode -eq "cloudflare") {
+            if ([string]::IsNullOrWhiteSpace($env:CF_TUNNELS_JSON)) {
+              throw "Missing CF_TUNNELS_JSON repository secret."
             }
-            return @{ Proc = $p; Endpoint = $ep }
-          }
+            $allCreds = $env:CF_TUNNELS_JSON | ConvertFrom-Json
+            $winCred = $allCreds.win
+            if (-not $winCred -or [string]::IsNullOrWhiteSpace($winCred.TunnelID)) {
+              throw "Missing 'win' tunnel entry in CF_TUNNELS_JSON."
+            }
+            Write-Host "::add-mask::$($winCred.TunnelSecret)"
 
-          $res = Start-PinggyTunnel
-          $proc = $res.Proc
-          $endpoint = $res.Endpoint
-
-          if (-not $endpoint) {
-            throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited))."
-          }
-
-          $lines = @(
-            "## Windows RDP VPS Ready",
-            "- **Specs:** $env:RUNNER_SPECS",
-            "- **Address (Computer):** ``$endpoint``",
-            "- **Username:** ``rdpuser``",
-            "- **Password:** (from ``RDP_PASSWORD`` secret)",
-            "- **Duration:** $mins minutes"
-          )
-          $summary = $lines -join "`n"
-          Write-Host $summary
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
-
-          $endAt = (Get-Date).AddMinutes($mins)
-          while ((Get-Date) -lt $endAt) {
-            if ($proc.HasExited) {
-              Write-Warning "Tunnel exited (code $($proc.ExitCode)). Restarting..."
-              $res = Start-PinggyTunnel
-              $proc = $res.Proc
-              if ($res.Endpoint) {
-                Write-Host "New endpoint: $($res.Endpoint)"
+            $cfExe = "$env:TEMP\cloudflared.exe"
+            if (-not (Test-Path $cfExe)) {
+              & curl.exe -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -o $cfExe
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cfExe)) {
+                throw "Failed to download cloudflared."
               }
             }
-            Start-Sleep -Seconds 30
+
+            $credPath = "$env:TEMP\cf_win_creds.json"
+            [System.IO.File]::WriteAllText($credPath, ($winCred | ConvertTo-Json -Compress))
+
+            $cfgPath = "$env:TEMP\cf_win_config.yml"
+            $credYaml = $credPath.Replace('\', '/')
+            $hostname = "win.toandinh027.cv"
+            $cfgText = @(
+              "tunnel: $($winCred.TunnelID)",
+              "credentials-file: $credYaml",
+              "ingress:",
+              "  - hostname: $hostname",
+              "    service: tcp://127.0.0.1:3389",
+              "  - service: http_status:404"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($cfgPath, $cfgText)
+
+            $logOut = "$env:TEMP\cf_out.log"
+            $logErr = "$env:TEMP\cf_err.log"
+
+            function Start-CfTunnel {
+              Remove-Item $logOut, $logErr -ErrorAction SilentlyContinue
+              $p = Start-Process -FilePath $cfExe `
+                -ArgumentList "tunnel --no-autoupdate --config `"$cfgPath`" run" `
+                -RedirectStandardOutput $logOut `
+                -RedirectStandardError $logErr `
+                -NoNewWindow -PassThru
+              $ok = $false
+              for ($i = 0; $i -lt 45; $i++) {
+                Start-Sleep -Seconds 1
+                $combined = ""
+                if (Test-Path $logOut) { $combined += (Get-Content $logOut -Raw -ErrorAction SilentlyContinue) }
+                if (Test-Path $logErr) { $combined += (Get-Content $logErr -Raw -ErrorAction SilentlyContinue) }
+                if ($combined -match "Registered tunnel connection") {
+                  $ok = $true
+                  break
+                }
+                if ($p.HasExited) { break }
+              }
+              return @{ Proc = $p; Registered = $ok }
+            }
+
+            $res = Start-CfTunnel
+            $proc = $res.Proc
+            if (-not $res.Registered) {
+              if (Test-Path $logOut) { Get-Content $logOut -Tail 30 | Write-Host }
+              if (Test-Path $logErr) { Get-Content $logErr -Tail 30 | Write-Host }
+              if (-not $proc.HasExited) { $proc.Kill() }
+              throw "Cloudflare Tunnel failed to register."
+            }
+
+            $lines = @(
+              "## Windows RDP VPS Ready (Cloudflare Tunnel)",
+              "- **Specs:** $env:RUNNER_SPECS",
+              "- **Domain:** ``$hostname``",
+              "- **Client command:** ``cloudflared access tcp --hostname $hostname --url 127.0.0.1:13389``",
+              "- **Remmina / RDP Server:** ``127.0.0.1:13389``",
+              "- **Username:** ``rdpuser``",
+              "- **Password:** (from ``RDP_PASSWORD`` secret)",
+              "- **Duration:** $mins minutes"
+            )
+            $summary = $lines -join "`n"
+            Write-Host $summary
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+            $endAt = (Get-Date).AddMinutes($mins)
+            while ((Get-Date) -lt $endAt) {
+              if ($proc.HasExited) {
+                Write-Warning "Cloudflare tunnel exited (code $($proc.ExitCode)). Restarting..."
+                $res = Start-CfTunnel
+                $proc = $res.Proc
+              }
+              Start-Sleep -Seconds 30
+            }
+            if (-not $proc.HasExited) { $proc.Kill() }
+          } else {
+            $knownHosts = "$env:TEMP\pinggy_known_hosts"
+            $keyPath = "$env:TEMP\pinggy_ed25519"
+            Remove-Item $keyPath, "$keyPath.pub" -ErrorAction SilentlyContinue
+            cmd.exe /c "ssh-keygen -q -t ed25519 -N `"`" -f `"$keyPath`""
+            if (-not (Test-Path $keyPath)) { throw "ssh-keygen failed." }
+
+            function Start-PinggyTunnel {
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = "ssh.exe"
+              $psi.Arguments = "-p 443 -T -i `"$keyPath`" -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$knownHosts`" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 4300:127.0.0.1:4300 -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
+              $psi.RedirectStandardInput = $true
+              $psi.RedirectStandardOutput = $false
+              $psi.RedirectStandardError = $false
+              $psi.UseShellExecute = $false
+              $psi.CreateNoWindow = $true
+              $p = [System.Diagnostics.Process]::Start($psi)
+
+              $ep = $null
+              for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Seconds 1
+                $json = & curl.exe -s --max-time 2 "http://127.0.0.1:4300/urls" 2>$null
+                if ($json) {
+                  try {
+                    $parsed = $json | ConvertFrom-Json
+                    if ($parsed.urls -and $parsed.urls.Count -gt 0) {
+                      $ep = ($parsed.urls[0] -replace '^tcp://', '')
+                      break
+                    }
+                  } catch { }
+                }
+                if ($p.HasExited) { break }
+              }
+              return @{ Proc = $p; Endpoint = $ep }
+            }
+
+            $res = Start-PinggyTunnel
+            $proc = $res.Proc
+            $endpoint = $res.Endpoint
+
+            if (-not $endpoint) {
+              throw "Failed to establish Pinggy TCP tunnel (exited=$($proc.HasExited))."
+            }
+
+            $lines = @(
+              "## Windows RDP VPS Ready (Pinggy)",
+              "- **Specs:** $env:RUNNER_SPECS",
+              "- **Address (Computer):** ``$endpoint``",
+              "- **Username:** ``rdpuser``",
+              "- **Password:** (from ``RDP_PASSWORD`` secret)",
+              "- **Duration:** $mins minutes"
+            )
+            $summary = $lines -join "`n"
+            Write-Host $summary
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+            $endAt = (Get-Date).AddMinutes($mins)
+            while ((Get-Date) -lt $endAt) {
+              if ($proc.HasExited) {
+                Write-Warning "Tunnel exited (code $($proc.ExitCode)). Restarting..."
+                $res = Start-PinggyTunnel
+                $proc = $res.Proc
+                if ($res.Endpoint) {
+                  Write-Host "New endpoint: $($res.Endpoint)"
+                }
+              }
+              Start-Sleep -Seconds 30
+            }
+            if (-not $proc.HasExited) { $proc.Kill() }
           }
-          if (-not $proc.HasExited) { $proc.Kill() }
