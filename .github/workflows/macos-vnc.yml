@@ -20,17 +20,17 @@ on:
           - macos-15-intel
           - macos-latest
       tunnel:
-        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h auto-rotate)'
+        description: 'Tunnel provider (pinggy = direct host:port 60m, cloudflare = 6h via cloudflared)'
         required: false
-        default: 'cloudflare'
+        default: 'pinggy'
         type: choice
         options:
-          - cloudflare
           - pinggy
+          - cloudflare
       duration_minutes:
-        description: 'Duration in minutes (1-355, default 355 = ~6 hours)'
+        description: 'Duration in minutes (1-355, default 55 for Pinggy 60m free)'
         required: false
-        default: '355'
+        default: '55'
         type: string
 
 jobs:
@@ -89,8 +89,8 @@ jobs:
       - name: Start Tunnel & Keep Alive
         env:
           CF_TUNNELS_JSON: ${{ secrets.CF_TUNNELS_JSON }}
-          TUNNEL_MODE: ${{ inputs.tunnel || 'cloudflare' }}
-          DURATION_MIN: ${{ inputs.duration_minutes || '355' }}
+          TUNNEL_MODE: ${{ inputs.tunnel || 'pinggy' }}
+          DURATION_MIN: ${{ inputs.duration_minutes || '55' }}
           MODE: ${{ inputs.mode || 'ssh' }}
         run: |
           set -euo pipefail
@@ -111,9 +111,9 @@ jobs:
             python3 - <<'PY'
           import json, os, subprocess, time
 
-          mins = 355
+          mins = 55
           try:
-              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "355"))))
+              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "55"))))
           except ValueError:
               pass
 
@@ -210,9 +210,9 @@ jobs:
             python3 - <<'PY'
           import json, os, subprocess, time, urllib.request
 
-          mins = 355
+          mins = 55
           try:
-              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "355"))))
+              mins = max(1, min(355, int(os.environ.get("DURATION_MIN", "55"))))
           except ValueError:
               pass
 
