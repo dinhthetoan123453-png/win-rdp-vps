@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tunnel:
-        description: 'Tunnel provider (cloudflare = 6h fixed domain, pinggy = 1h auto-rotate)'
+        description: 'Tunnel provider (pinggy = direct RDP from any device 60m, cloudflare = 6h via cloudflared)'
         required: false
-        default: 'cloudflare'
+        default: 'pinggy'
         type: choice
         options:
-          - cloudflare
           - pinggy
+          - cloudflare
       duration_minutes:
-        description: 'Duration in minutes (1-355, default 355 = ~6 hours)'
+        description: 'Duration in minutes (1-355, default 55 for Pinggy 60m free)'
         required: false
-        default: '355'
+        default: '55'
         type: string
 
 jobs:
@@ -97,16 +97,16 @@ jobs:
         shell: powershell
         env:
           CF_TUNNELS_JSON: ${{ secrets.CF_TUNNELS_JSON }}
-          TUNNEL_MODE: ${{ inputs.tunnel || 'cloudflare' }}
+          TUNNEL_MODE: ${{ inputs.tunnel || 'pinggy' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $mins = 355
+          $mins = 55
           [void][int]::TryParse("${{ inputs.duration_minutes }}", [ref]$mins)
           if ($mins -lt 1) { $mins = 1 }
           if ($mins -gt 355) { $mins = 355 }
 
           $tunnelMode = $env:TUNNEL_MODE
-          if ([string]::IsNullOrWhiteSpace($tunnelMode)) { $tunnelMode = "cloudflare" }
+          if ([string]::IsNullOrWhiteSpace($tunnelMode)) { $tunnelMode = "pinggy" }
 
           if ($tunnelMode -eq "cloudflare") {
             if ([string]::IsNullOrWhiteSpace($env:CF_TUNNELS_JSON)) {
